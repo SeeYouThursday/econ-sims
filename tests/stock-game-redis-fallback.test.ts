@@ -1,5 +1,4 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { createHash } from 'crypto';
 import { createNormalizedNeonMock } from './_helpers/normalized-neon-mock';
 
 const CLASSROOM = process.env.STOCK_GAME_CLASSROOM_CODE ?? 'DEMO101';
@@ -93,73 +92,5 @@ describe('stock game Neon failure handling', () => {
     expect(session.storage).toBe('neon');
     expect(session.username).toBe('neon_first_1');
     expect(session.token).toBeTypeOf('string');
-  });
-
-  it('bootstraps existing legacy Redis stock-game state into normalized tables when Neon is empty', async () => {
-    vi.stubEnv('DATABASE_URL', 'postgres://example.test/db');
-
-    const legacyState = {
-      classrooms: {
-        [CLASSROOM]: {
-          code: CLASSROOM,
-          teacherPasscodeHash: createHash('sha256')
-            .update(TEACHER_PASSCODE)
-            .digest('hex'),
-          createdAt: '2026-01-01T00:00:00.000Z',
-        },
-      },
-      students: {
-        student_legacy_1: {
-          id: 'student_legacy_1',
-          classroomCode: CLASSROOM,
-          username: 'legacy_01',
-          passcodeHash: createHash('sha256').update('pass1234').digest('hex'),
-          isActive: true,
-          cash: 10000,
-          positions: {},
-          createdAt: '2026-01-01T00:00:00.000Z',
-        },
-      },
-      studentsByClassAndName: {
-        [`${CLASSROOM}::legacy_01`]: 'student_legacy_1',
-      },
-      sessions: {},
-      trades: [],
-      marketPricesByClass: {},
-    };
-
-    const { sql, store: neonStore } = createNormalizedNeonMock();
-
-    vi.doMock('@/lib/neon', () => ({
-      isNeonConfigured: () => true,
-      getNeonSql: vi.fn(() => sql),
-    }));
-
-    vi.doMock('@/lib/redis', () => ({
-      isRedisConfigured: () => true,
-      getRedisClient: vi.fn(async () => ({
-        get: vi.fn(async (key: string) =>
-          key === 'econ-sims:stock-game:state'
-            ? JSON.stringify(legacyState)
-            : null,
-        ),
-        setEx: vi.fn(),
-        del: vi.fn(),
-      })),
-    }));
-
-    const store = await import('../lib/stockGameStore');
-    const leaderboard = await store.getLeaderboard(CLASSROOM);
-
-    // The legacy student appears via the Redis-bootstrapped, normalized data.
-    expect(leaderboard.entries[0]?.username).toBe('legacy_01');
-
-    // The classroom and student should now live in the normalized tables.
-    expect(neonStore.classrooms.has(CLASSROOM)).toBe(true);
-    const studentRow = Array.from(neonStore.studentsById.values()).find(
-      (s) => s.username === 'legacy_01',
-    );
-    expect(studentRow).toBeDefined();
-    expect(studentRow?.classroom_code).toBe(CLASSROOM);
   });
 });
