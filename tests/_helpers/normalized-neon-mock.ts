@@ -9,7 +9,6 @@ export type NormalizedNeonStore = {
   trades: Row[];
   marketPrices: Map<string, Map<string, Row>>; // classroom -> symbol -> row
   aliases: Row[];
-  legacyState: Row | null;
 };
 
 function createStore(initial?: Partial<NormalizedNeonStore>): NormalizedNeonStore {
@@ -20,7 +19,6 @@ function createStore(initial?: Partial<NormalizedNeonStore>): NormalizedNeonStor
     trades: initial?.trades ?? [],
     marketPrices: initial?.marketPrices ?? new Map(),
     aliases: initial?.aliases ?? [],
-    legacyState: initial?.legacyState ?? null,
   };
 }
 
@@ -58,6 +56,58 @@ function setMarketPrice(
 }
 
 /**
+ * Mirrors the production balance derivation — fetchNeonStudentBalance() in
+ * lib/stockGame/neonSchema.ts and computeMemoryStudentBalance() in
+ * lib/stockGame/memoryState.ts. Cash is the student's own snapshotted
+ * starting cash plus each trade's signed cost; positions are per-symbol net
+ * shares with non-positive holdings dropped. Keep all three in sync.
+ */
+function derivedBalance(store: NormalizedNeonStore, studentId: string) {
+  const student = store.studentsById.get(studentId);
+  if (!student) return null;
+
+  // The student's own snapshotted endowment, NOT the classroom's current
+  // setting — mirrors fetchNeonStudentBalance / computeMemoryStudentBalance.
+  const startingCash = Number(student.starting_cash ?? 1_000_000);
+  let cash = startingCash;
+  const netShares: Record<string, number> = {};
+
+  for (const trade of store.trades) {
+    if (String(trade.student_id) !== studentId) continue;
+    const shares = Number(trade.shares);
+    const symbol = String(trade.symbol);
+    const value = shares * Number(trade.price);
+    if (String(trade.side) === 'buy') {
+      cash -= value;
+      netShares[symbol] = (netShares[symbol] ?? 0) + shares;
+    } else {
+      cash += value;
+      netShares[symbol] = (netShares[symbol] ?? 0) - shares;
+    }
+  }
+
+  const positions: Record<string, number> = {};
+  for (const [symbol, shares] of Object.entries(netShares)) {
+    if (shares > 0) positions[symbol] = shares;
+  }
+
+  return { startingCash, cash, positions };
+}
+
+function holdingsValueFor(
+  store: NormalizedNeonStore,
+  classroomCode: string,
+  positions: Record<string, number>,
+) {
+  const prices = store.marketPrices.get(classroomCode);
+  let total = 0;
+  for (const [symbol, shares] of Object.entries(positions)) {
+    total += shares * Number(prices?.get(symbol)?.price ?? 0);
+  }
+  return total;
+}
+
+/**
  * Builds a `vi.fn()` that mimics enough of the Neon serverless template-tag
  * driver to exercise our normalized stockGameStore code paths.
  *
@@ -82,77 +132,64 @@ export function createNormalizedNeonMock(initial?: Partial<NormalizedNeonStore>)
         return [];
       }
 
-      // ---- placeTrade atomic CTE ----
-      // Matched up-front because the CTE contains 'update students set',
-      // 'insert into trades', and 'insert into market_prices' substrings that
-      // would otherwise be claimed by less-specific branches below. Parameter
-      // positions mirror lib/stockGameStore.ts placeTrade — keep in sync.
-      if (q.includes('with trade_attempt as') && q.includes('update students')) {
-        // Parameter index layout (one position per ${...}):
-        //  [0]  cashDelta
-        //  [1]  side  (CASE WHEN side::text = 'buy' THEN ... in positions)
-        //  [2]  symbol (ARRAY[symbol] for buy jsonb_set)
-        //  [3]  symbol (positions->>symbol for buy)
-        //  [4]  shares (buy delta)
-        //  [5]  symbol (positions->>symbol for sell guard inside positions CASE)
-        //  [6]  shares (sell delta inside positions CASE)
-        //  [7]  symbol (ARRAY[symbol] for sell jsonb_set)
-        //  [8]  symbol (positions->>symbol inside sell jsonb_set)
-        //  [9]  shares (sell jsonb_set delta)
-        //  [10] symbol (positions - symbol ELSE branch)
-        //  [11] studentId   (WHERE id = ...)
-        //  [12] side        (CASE WHEN side::text = 'buy' THEN cash >= ?)
-        //  [13] cost        (cash >= ?)
-        //  [14] symbol      (sell guard COALESCE((positions->>symbol)::int, 0))
-        //  [15] shares      (sell guard >= shares)
-        //  [16] tradeId
-        //  [17] symbol      (INSERT INTO trades VALUES symbol)
-        //  [18] side
-        //  [19] shares
-        //  [20] price
-        //  [21] quoteAsOf
-        //  [22] executedAt
-        //  [23] symbol      (market_prices upsert)
-        //  [24] price
-        const side = String(values[1]).toLowerCase() as 'buy' | 'sell';
-        const symbol = String(values[2]);
-        const shares = Number(values[4]);
-        const studentId = String(values[11]);
-        const cost = Number(values[13]);
-        const tradeId = String(values[16]);
-        const price = Number(values[20]);
-        const quoteAsOf = String(values[21]);
-        const executedAt = String(values[22]);
+      // ---- placeTrade: statement 1 of 2, the row lock ----
+      // Real Postgres uses this to serialize concurrent trades for one student.
+      // Nothing to serialize in a single-threaded mock, so it just confirms the
+      // student exists. Matched before the generic students SELECT below.
+      if (q.includes('for update')) {
+        const student = store.studentsById.get(String(values[0]));
+        return student ? [{ id: student.id }] : [];
+      }
 
-        const student = store.studentsById.get(studentId);
-        if (!student) return [];
+      // ---- placeTrade: statement 2 of 2, gate + insert ----
+      // Matched up-front because the CTE contains 'insert into trades' and
+      // 'insert into market_prices' substrings that less-specific branches
+      // below would otherwise claim. Parameter positions mirror
+      // lib/stockGame/trades.ts placeTrade — keep in sync.
+      if (q.includes('with balance as') && q.includes('insert into trades')) {
+        // Parameter index layout (one position per ${...}). The endowment is
+        // read from students.starting_cash, so it binds no parameter here.
+        //  [0]  symbol        (symbol_shares CASE)
+        //  [1]  studentId     (balance WHERE s.id = ...)
+        //  [2]  tradeId
+        //  [3]  classroomCode
+        //  [4]  studentId
+        //  [5]  symbol
+        //  [6]  side
+        //  [7]  shares
+        //  [8]  price
+        //  [9]  quoteAsOf
+        //  [10] executedAt
+        //  [11] side          (affordability CASE)
+        //  [12] cost          (balance.cash >= ?)
+        //  [13] shares        (balance.symbol_shares >= ?)
+        //  [14] classroomCode (market_prices upsert)
+        //  [15] symbol
+        //  [16] price
+        const tradeId = String(values[2]);
+        const classroomCode = String(values[3]);
+        const studentId = String(values[4]);
+        const symbol = String(values[5]);
+        const side = String(values[6]).toLowerCase() as 'buy' | 'sell';
+        const shares = Number(values[7]);
+        const price = Number(values[8]);
+        const quoteAsOf = String(values[9]);
+        const executedAt = String(values[10]);
+        const cost = Number(values[12]);
 
-        const positions = { ...(student.positions as Record<string, number>) };
-        const currentShares = Number(positions[symbol] ?? 0);
-        const currentCash = Number(student.cash);
+        // Gate on the derived balance, exactly as the SQL's `balance` CTE does.
+        const balance = derivedBalance(store, studentId);
+        if (!balance) return [];
 
         if (side === 'buy') {
-          if (currentCash < cost) return [];
-          positions[symbol] = currentShares + shares;
-        } else {
-          if (currentShares < shares) return [];
-          const remaining = currentShares - shares;
-          if (remaining > 0) positions[symbol] = remaining;
-          else delete positions[symbol];
+          if (balance.cash < cost) return [];
+        } else if ((balance.positions[symbol] ?? 0) < shares) {
+          return [];
         }
-
-        const newCash = side === 'buy' ? currentCash - cost : currentCash + cost;
-        const updated: Row = {
-          ...student,
-          cash: newCash,
-          positions,
-          updated_at: new Date().toISOString(),
-        };
-        store.studentsById.set(studentId, updated);
 
         store.trades.push({
           id: tradeId,
-          classroom_code: student.classroom_code,
+          classroom_code: classroomCode,
           student_id: studentId,
           symbol,
           side,
@@ -162,36 +199,26 @@ export function createNormalizedNeonMock(initial?: Partial<NormalizedNeonStore>)
           executed_at: executedAt,
         });
 
-        setMarketPrice(store, String(student.classroom_code), symbol, price);
+        setMarketPrice(store, classroomCode, symbol, price);
 
+        return [{ id: tradeId }];
+      }
+
+      // ---- fetchNeonStudentBalance: derived cash + positions ----
+      if (q.includes('with cash_total as')) {
+        // [0] studentId (cash_total), [1] studentId (net_positions)
+        const balance = derivedBalance(store, String(values[0]));
+        // Real SQL always returns one row; cash is NULL when the student is
+        // missing, which is how the caller detects that.
         return [
-          {
-            id: studentId,
-            classroom_code: student.classroom_code,
-            cash: newCash,
-            positions,
-            username: student.username,
-          },
+          balance
+            ? {
+                starting_cash: balance.startingCash,
+                cash: balance.cash,
+                positions: balance.positions,
+              }
+            : { starting_cash: null, cash: null, positions: {} },
         ];
-      }
-
-      // ---- Legacy stock_game_state ----
-      if (q.includes('from stock_game_state')) {
-        if (q.includes('select')) {
-          return store.legacyState ? [{ data: store.legacyState }] : [];
-        }
-        if (q.includes('delete')) {
-          store.legacyState = null;
-          return [];
-        }
-      }
-      if (q.includes('insert into stock_game_state')) {
-        const incoming = values[1];
-        store.legacyState =
-          typeof incoming === 'string'
-            ? (JSON.parse(incoming) as Row)
-            : (incoming as Row);
-        return [];
       }
 
       // ---- Aliases (from studentAliasStore) ----
@@ -338,12 +365,12 @@ export function createNormalizedNeonMock(initial?: Partial<NormalizedNeonStore>)
 
       // ---- Students: insert ----
       if (q.includes('insert into students')) {
+        // Student rows carry no money columns — balances derive from `trades`.
         if (q.includes('from unnest')) {
           // createStudentsBatch:
-          //   values[0]=classroomCode, values[1]=startingCash, values[2]=createdAt,
-          //   values[3]=ids[], values[4]=usernames[], values[5]=passcodeHashes[]
-          //
-          // startingCash is integer cents (AGENTS.md §3); 1_000_000 = $10,000.
+          //   values[0]=classroomCode, values[1]=startingCash,
+          //   values[2]=createdAt, values[3]=ids[], values[4]=usernames[],
+          //   values[5]=passcodeHashes[]
           const classroomCode = values[0] as string;
           const startingCash = Number(values[1] ?? 1_000_000);
           const createdAt = values[2];
@@ -357,8 +384,7 @@ export function createNormalizedNeonMock(initial?: Partial<NormalizedNeonStore>)
               username: usernames[i],
               passcode_hash: passcodeHashes[i],
               is_active: true,
-              cash: startingCash,
-              positions: {},
+              starting_cash: startingCash,
               created_at: createdAt,
               updated_at: new Date().toISOString(),
             });
@@ -366,42 +392,27 @@ export function createNormalizedNeonMock(initial?: Partial<NormalizedNeonStore>)
           return [];
         }
 
-        // Single insert — three known forms:
-        //   6 params: createStudent(id, classroomCode, username, passcodeHash, cash, createdAt)
-        //   7 params: recovery(id, classroomCode, username, passcodeHash, isActive, cash, createdAt)
-        //   8 params: migration(id, classroomCode, username, passcodeHash, isActive, cash, positions, createdAt)
+        // Single insert — two known forms:
+        //   6 params: createStudent(id, classroomCode, username, passcodeHash,
+        //             startingCash, createdAt) — is_active is the literal TRUE
+        //   7 params: recovery(id, classroomCode, username, passcodeHash,
+        //             isActive, startingCash, createdAt)
         const id = values[0] as string;
         const classroomCode = values[1] as string;
         const username = String(values[2]);
         const passcodeHash = values[3] as string;
 
-        // cash is integer cents (AGENTS.md §3); 1_000_000 = $10,000 default.
         let isActive = true;
-        let cash = 1_000_000;
-        let parsedPositions: Record<string, number> = {};
+        let startingCash = 1_000_000;
         let createdAt: unknown = new Date().toISOString();
 
         if (values.length === 6) {
-          cash = Number(values[4] ?? 1_000_000);
+          startingCash = Number(values[4] ?? 1_000_000);
           createdAt = values[5];
         } else if (values.length === 7) {
           isActive = Boolean(values[4]);
-          cash = Number(values[5] ?? 1_000_000);
+          startingCash = Number(values[5] ?? 1_000_000);
           createdAt = values[6];
-        } else if (values.length === 8) {
-          isActive = Boolean(values[4]);
-          cash = Number(values[5] ?? 1_000_000);
-          const raw = values[6];
-          if (typeof raw === 'string') {
-            try {
-              parsedPositions = JSON.parse(raw) as Record<string, number>;
-            } catch {
-              parsedPositions = {};
-            }
-          } else if (raw && typeof raw === 'object') {
-            parsedPositions = raw as Record<string, number>;
-          }
-          createdAt = values[7];
         }
 
         const dup =
@@ -420,8 +431,7 @@ export function createNormalizedNeonMock(initial?: Partial<NormalizedNeonStore>)
           username,
           passcode_hash: passcodeHash,
           is_active: isActive,
-          cash,
-          positions: parsedPositions,
+          starting_cash: startingCash,
           created_at: createdAt,
           updated_at: new Date().toISOString(),
         });
@@ -433,25 +443,9 @@ export function createNormalizedNeonMock(initial?: Partial<NormalizedNeonStore>)
       // where SET sits on its own line still matches. The trade CTE is
       // claimed by the placeTrade branch above this block.
       if (q.includes('update students')) {
-        // manageStudent.reset: SET cash = ?, positions = '{}'::jsonb WHERE id = ?
-        if (
-          q.includes('cash =') &&
-          q.includes("positions = '{}'::jsonb") &&
-          q.includes('where id')
-        ) {
-          const cash = Number(values[0] ?? 0);
-          const id = values[1] as string;
-          const existing = store.studentsById.get(id);
-          if (existing) {
-            store.studentsById.set(id, {
-              ...existing,
-              cash,
-              positions: {},
-              updated_at: new Date().toISOString(),
-            });
-          }
-          return [];
-        }
+        // No reset branch here: a reset is a DELETE of the student's trades
+        // (handled below), since balances derive from the ledger.
+        //
         // manageStudent.deactivate: SET is_active = FALSE WHERE id = ?
         // manageStudent.activate:   SET is_active = TRUE  WHERE id = ?
         if (q.includes('is_active = false') && q.includes('where id')) {
@@ -532,7 +526,7 @@ export function createNormalizedNeonMock(initial?: Partial<NormalizedNeonStore>)
           if (q.includes('classroom_code_actual')) {
             // assertCanAttemptStudentTrade widens the JOIN to hand back a full
             // Classroom row; keys must match the c.* AS classroom_* aliases in
-            // lib/stockGameStore.ts so decodeNeonClassroom decodes correctly.
+            // lib/stockGame/trades.ts so decodeNeonClassroom decodes correctly.
             return [
               {
                 token: session.token,
@@ -704,42 +698,52 @@ export function createNormalizedNeonMock(initial?: Partial<NormalizedNeonStore>)
       }
 
       // ---- Leaderboard / roster aggregates ----
-      if (q.includes('jsonb_each_text')) {
-        // students × market_prices aggregation
+      // Both getLeaderboard() and listStudentsForClassroom() aggregate the
+      // `trades` ledger per student; the roster form additionally joins
+      // active_sessions. values[0] is classroomCode in both (the first bound
+      // param, in the classroom_students CTE).
+      if (q.includes('with classroom_students as')) {
         const classroomCode = values[0] as string;
-        const minExpires = q.includes('expires_at') ? Number(values[1]) : 0;
-        const prices = store.marketPrices.get(classroomCode) ?? new Map();
         const studentsInClass = Array.from(store.studentsById.values()).filter(
           (s) => s.classroom_code === classroomCode,
         );
+
         const activeIds = new Set<string>();
-        for (const s of store.sessions.values()) {
-          if (
-            s.classroom_code === classroomCode &&
-            Number(s.expires_at) >= minExpires
-          ) {
-            activeIds.add(String(s.student_id));
+        if (q.includes('active_sessions')) {
+          const now = Date.now();
+          for (const s of store.sessions.values()) {
+            if (
+              s.classroom_code === classroomCode &&
+              Number(s.expires_at) >= now
+            ) {
+              activeIds.add(String(s.student_id));
+            }
           }
         }
+
         const rows = studentsInClass.map((s) => {
-          const positions = (s.positions as Record<string, number>) ?? {};
-          let holdings = 0;
-          for (const [symbol, shares] of Object.entries(positions)) {
-            const p = prices.get(symbol);
-            if (p) holdings += Number(shares) * Number(p.price);
-          }
-          const cash = Number(s.cash);
+          const balance = derivedBalance(store, String(s.id)) ?? {
+            startingCash: 0,
+            cash: 0,
+            positions: {},
+          };
+          const holdings = holdingsValueFor(
+            store,
+            classroomCode,
+            balance.positions,
+          );
           return {
             id: s.id,
             username: s.username,
             is_active: s.is_active,
-            cash,
+            cash: balance.cash,
             created_at: s.created_at,
             holdings_value: holdings,
-            total_value: cash + holdings,
+            total_value: balance.cash + holdings,
             has_active_session: activeIds.has(String(s.id)),
           };
         });
+
         if (q.includes('order by total_value')) {
           rows.sort(
             (a, b) =>
@@ -759,5 +763,17 @@ export function createNormalizedNeonMock(initial?: Partial<NormalizedNeonStore>)
     },
   );
 
-  return { sql, store };
+  // placeTrade issues its lock + gate as sql.transaction([...]). Because this
+  // mock's tagged template executes eagerly, the queries have already run by
+  // the time they arrive here, so this just resolves them in order and returns
+  // one result array per statement — matching the driver's shape.
+  //
+  // NOTE: this cannot reproduce real locking or MVCC snapshot behavior, so no
+  // test built on this mock can prove the concurrency gate in placeTrade
+  // actually holds. That requires an integration test against real Postgres.
+  const transaction = vi.fn(async (queries: Array<Promise<unknown>>) =>
+    Promise.all(queries),
+  );
+
+  return { sql: Object.assign(sql, { transaction }), store };
 }

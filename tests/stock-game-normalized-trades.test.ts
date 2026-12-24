@@ -9,6 +9,14 @@ const STUDENT_PASSCODE = 'pass1234';
 // 1_000_000 cents = $10,000 default starting cash.
 const STARTING_CASH = 1_000_000;
 
+// Relative to now, not a fixed date: a classroom expires
+// DEFAULT_CLASSROOM_DURATION_DAYS (30) after created_at, so a hardcoded date
+// turns these tests into time bombs that start failing a month after they were
+// written (which is exactly what happened before).
+const CLASSROOM_CREATED_AT = new Date(
+  Date.now() - 24 * 60 * 60 * 1000,
+).toISOString();
+
 function seededClassroomMock() {
   return createNormalizedNeonMock({
     classrooms: new Map([
@@ -23,8 +31,8 @@ function seededClassroomMock() {
           title: null,
           starting_cash: null,
           duration_days: null,
-          created_at: '2026-05-01T00:00:00.000Z',
-          updated_at: '2026-05-01T00:00:00.000Z',
+          created_at: CLASSROOM_CREATED_AT,
+          updated_at: CLASSROOM_CREATED_AT,
         },
       ],
     ]),
@@ -47,9 +55,8 @@ describe('placeTrade against normalized mock', () => {
       getNeonSql: () => sql,
     }));
 
-    const { createStudent, loginStudent, placeTrade } = await import(
-      '../lib/stockGameStore'
-    );
+    const { createStudent, loginStudent, placeTrade, getPortfolio } =
+      await import('../lib/stockGameStore');
 
     const { studentId } = await createStudent({
       classroomCode: CLASSROOM,
@@ -78,11 +85,21 @@ describe('placeTrade against normalized mock', () => {
     expect(buyResult.portfolio.cash).toBe(STARTING_CASH - 100_000);
     expect(buyResult.portfolio.positions.AAPL).toBe(10);
 
-    const studentAfterBuy = neonStore.studentsById.get(studentId);
-    expect(studentAfterBuy?.cash).toBe(STARTING_CASH - 100_000);
-    expect(
-      (studentAfterBuy?.positions as Record<string, number>)?.AAPL,
-    ).toBe(10);
+    // The ledger is the source of truth — there is no stored cash/positions
+    // column to inspect. Assert the recorded trade, then re-derive the balance
+    // through the public read path.
+    expect(neonStore.trades).toHaveLength(1);
+    expect(neonStore.trades[0]).toMatchObject({
+      student_id: studentId,
+      symbol: 'AAPL',
+      side: 'buy',
+      shares: 10,
+      price: 10_000,
+    });
+
+    const portfolioAfterBuy = await getPortfolio(token);
+    expect(portfolioAfterBuy.cash).toBe(STARTING_CASH - 100_000);
+    expect(portfolioAfterBuy.positions.AAPL).toBe(10);
 
     // 4 shares @ $110 = 4 * 11_000 cents = 44_000 cents credited.
     const sellResult = await placeTrade({
@@ -111,11 +128,10 @@ describe('placeTrade against normalized mock', () => {
       getNeonSql: () => sql,
     }));
 
-    const { createStudent, loginStudent, placeTrade } = await import(
-      '../lib/stockGameStore'
-    );
+    const { createStudent, loginStudent, placeTrade, getPortfolio } =
+      await import('../lib/stockGameStore');
 
-    const { studentId } = await createStudent({
+    await createStudent({
       classroomCode: CLASSROOM,
       teacherPasscode: TEACHER_PASSCODE,
       username: 'broke_01',
@@ -139,10 +155,12 @@ describe('placeTrade against normalized mock', () => {
       }),
     ).rejects.toThrow('Insufficient cash');
 
-    const student = neonStore.studentsById.get(studentId);
-    expect(student?.cash).toBe(STARTING_CASH);
-    expect(student?.positions).toEqual({});
+    // A rejected trade must leave no ledger entry, so the derived balance is
+    // untouched.
     expect(neonStore.trades).toHaveLength(0);
+    const portfolio = await getPortfolio(token);
+    expect(portfolio.cash).toBe(STARTING_CASH);
+    expect(portfolio.positions).toEqual({});
   });
 
   it('rejects a sell when shares are not held', async () => {
@@ -178,6 +196,62 @@ describe('placeTrade against normalized mock', () => {
         quoteAsOf: '2026-05-01',
       }),
     ).rejects.toThrow('Insufficient shares');
+  });
+
+  it('does not rewrite an existing student’s balance when the classroom’s starting cash is edited', async () => {
+    const { sql } = seededClassroomMock();
+    vi.doMock('../lib/neon', () => ({
+      isNeonConfigured: () => true,
+      getNeonSql: () => sql,
+    }));
+
+    const {
+      createStudent,
+      loginStudent,
+      placeTrade,
+      getPortfolio,
+      ensureTeacherClassroom,
+    } = await import('../lib/stockGameStore');
+
+    await createStudent({
+      classroomCode: CLASSROOM,
+      teacherPasscode: TEACHER_PASSCODE,
+      username: 'seeded_01',
+      studentPasscode: STUDENT_PASSCODE,
+    });
+    const { token } = await loginStudent({
+      classroomCode: CLASSROOM,
+      username: 'seeded_01',
+      studentPasscode: STUDENT_PASSCODE,
+    });
+
+    // 10 shares @ $100 = 100_000 cents debited.
+    await placeTrade({
+      token,
+      symbol: 'AAPL',
+      side: 'buy',
+      shares: 10,
+      price: 10_000,
+      quoteAsOf: '2026-05-01',
+    });
+    expect((await getPortfolio(token)).cash).toBe(STARTING_CASH - 100_000);
+
+    // Halve the classroom's starting cash after the student has traded. The
+    // endowment is snapshotted per student, so this must affect only students
+    // created afterwards. If the balance derivation ever reads
+    // classrooms.starting_cash again, this student's cash silently becomes
+    // 500_000 - 100_000 = 400_000 (and a bigger trade would go negative).
+    await ensureTeacherClassroom({
+      classroomCode: CLASSROOM,
+      teacherUserId: 'teacher_owner_1',
+      startingCash: 500_000,
+    });
+
+    const portfolio = await getPortfolio(token);
+    expect(portfolio.cash).toBe(STARTING_CASH - 100_000);
+    expect(portfolio.positions.AAPL).toBe(10);
+    // P&L is measured against the same endowment the cash derives from.
+    expect(portfolio.pnlValue).toBe(portfolio.totalValue - STARTING_CASH);
   });
 });
 
@@ -234,8 +308,13 @@ describe('manageStudent against normalized mock', () => {
       getNeonSql: () => sql,
     }));
 
-    const { createStudent, loginStudent, placeTrade, manageStudent } =
-      await import('../lib/stockGameStore');
+    const {
+      createStudent,
+      loginStudent,
+      placeTrade,
+      manageStudent,
+      getPortfolio,
+    } = await import('../lib/stockGameStore');
 
     const { studentId } = await createStudent({
       classroomCode: CLASSROOM,
@@ -258,9 +337,9 @@ describe('manageStudent against normalized mock', () => {
       quoteAsOf: '2026-05-01',
     });
 
-    expect(neonStore.studentsById.get(studentId)?.cash).toBe(
-      STARTING_CASH - 50_000,
-    );
+    const portfolioBeforeReset = await getPortfolio(token);
+    expect(portfolioBeforeReset.cash).toBe(STARTING_CASH - 50_000);
+    expect(portfolioBeforeReset.positions.AAPL).toBe(5);
 
     await manageStudent({
       classroomCode: CLASSROOM,
@@ -269,11 +348,21 @@ describe('manageStudent against normalized mock', () => {
       action: 'reset',
     });
 
-    const studentAfter = neonStore.studentsById.get(studentId);
-    expect(Number(studentAfter?.cash)).toBe(STARTING_CASH);
-    expect(studentAfter?.positions).toEqual({});
+    // Clearing the ledger IS the reset: with no trades left, the derived
+    // balance falls back to the classroom's starting cash.
     expect(neonStore.trades.filter((t) => t.student_id === studentId)).toEqual(
       [],
     );
+
+    // The reset also revokes sessions, so read the balance back through a
+    // fresh login rather than the now-dead token.
+    const { token: tokenAfterReset } = await loginStudent({
+      classroomCode: CLASSROOM,
+      username: 'reset_01',
+      studentPasscode: STUDENT_PASSCODE,
+    });
+    const portfolioAfterReset = await getPortfolio(tokenAfterReset);
+    expect(portfolioAfterReset.cash).toBe(STARTING_CASH);
+    expect(portfolioAfterReset.positions).toEqual({});
   });
 });

@@ -32,7 +32,6 @@ function buildBaselineAudit({
   return {
     classroomCode,
     asOf: new Date().toISOString(),
-    retentionDays: 180,
     studentCount,
     activeSessionCount: 0,
     tradeCount: 0,

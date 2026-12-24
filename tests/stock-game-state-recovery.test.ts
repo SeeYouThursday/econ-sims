@@ -15,6 +15,11 @@ describe('stock game state recovery from alias store', () => {
       await import('../lib/passcodeCipher');
     const encryptedPasscode = encryptRecoverablePasscode('pass1234');
 
+    // Relative to now, not a fixed date: a classroom expires 30 days after
+    // created_at, so a hardcoded date makes this a time bomb that starts
+    // failing a month after it was written.
+    const createdAt = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+
     // Pre-seed the normalized mock with a classroom but no student. The alias
     // table contains the recoverable credentials for steady_turtle17.
     const { sql, store: neonStore } = createNormalizedNeonMock({
@@ -28,8 +33,8 @@ describe('stock game state recovery from alias store', () => {
             title: null,
             starting_cash: null,
             duration_days: null,
-            created_at: '2026-04-29T19:08:46.755Z',
-            updated_at: '2026-04-29T19:08:46.755Z',
+            created_at: createdAt,
+            updated_at: createdAt,
           },
         ],
       ]),
@@ -39,7 +44,7 @@ describe('stock game state recovery from alias store', () => {
           username: 'steady_turtle17',
           student_passcode_encrypted: encryptedPasscode,
           is_active: true,
-          created_at: '2026-04-29T19:08:46.755Z',
+          created_at: createdAt,
         },
       ],
     });
